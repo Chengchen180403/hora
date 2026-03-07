@@ -102,6 +102,11 @@ class AllegroHandHora(VecTask):
 
         self.rot_axis_buf = torch.zeros((self.num_envs, 3), device=self.device, dtype=torch.float)
 
+        # goal position and rotation buffers for UniDexGrasp2-style reward
+        self.goal_pos = torch.zeros((self.num_envs, 3), device=self.device, dtype=torch.float)
+        self.goal_rot = torch.zeros((self.num_envs, 4), device=self.device, dtype=torch.float)
+        self.goal_rot[:, 3] = 1.0  # identity quaternion (w=1)
+
         # useful buffers
         self.object_rot_prev = self.object_rot.clone()
         self.object_pos_prev = self.object_pos.clone()
@@ -302,6 +307,11 @@ class AllegroHandHora(VecTask):
         self.proprio_hist_buf[env_ids] = 0
         self.at_reset_buf[env_ids] = 1
 
+        # 9. 重置目标位置：目标是在物体初始位置上方 liftZ 处
+        self.goal_pos[env_ids, :2] = self.object_init_state[env_ids, :2]
+        self.goal_pos[env_ids, 2] = self.object_init_state[env_ids, 2] + self.lift_z
+        self.goal_rot[env_ids] = torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=torch.float, device=self.device)
+
     def compute_observations(self):
         self._refresh_gym()
         # deal with normal observation, do sliding window
@@ -352,6 +362,9 @@ class AllegroHandHora(VecTask):
             torque_penalty, self.torque_penalty_scale,
             work_penalty, self.work_penalty_scale,
         )
+        # Add UniDexGrasp2-style reward on top of existing reward
+        self.rew_buf[:] += self.compute_unigrasp_reward(actions)
+
         self.reset_buf[:] = self.check_termination(self.object_pos)
         self.extras['rotation_reward'] = rotate_reward.mean()
         self.extras['object_linvel_penalty'] = object_linvel_penalty.mean()
@@ -380,6 +393,63 @@ class AllegroHandHora(VecTask):
             tprint(info)
             if self.env_evaluated >= self.max_evaluate_envs:
                 exit()
+
+    def compute_unigrasp_reward(self, actions):
+        """
+        Compute UniDexGrasp2-style reward for downward grasping.
+
+        Implements a 4-layer hierarchical reward:
+          Layer 1: Base hand attraction  (-0.5 * finger_dist - 1.0 * hand_dist)
+          Layer 2: Goal tracking         (activated when hand and fingers are close)
+          Layer 3: Staged lift reward    (object_height >= lift_z / maintain_z)
+          Layer 4: Success bonus         (goal_dist <= success_distance)
+        """
+        obj_pos = self.object_pos  # [num_envs, 3]
+
+        # Fingertip positions (body indices 4, 8, 12, 16 in allegro hand)
+        finger_pos = self.rigid_body_states[:, [4, 8, 12, 16], :3]  # [num_envs, 4, 3]
+        # Palm position (body index 0 = base/palm link)
+        hand_pos = self.rigid_body_states[:, 0, :3]  # [num_envs, 3]
+
+        # Layer 1: Base hand attraction
+        finger_dist = torch.norm(finger_pos - obj_pos.unsqueeze(1), dim=-1).sum(-1)  # [num_envs]
+        hand_dist = torch.norm(hand_pos - obj_pos, dim=-1)  # [num_envs]
+        reward_base = -0.5 * finger_dist - 1.0 * hand_dist
+
+        # Layer 2: Goal tracking (only when hand and fingers are both close)
+        goal_dist = torch.norm(obj_pos - self.goal_pos, dim=-1)  # [num_envs]
+        hand_close = (hand_dist < 0.2).float()
+        avg_finger_dist = finger_dist / 4.0
+        fingers_close = (avg_finger_dist < 0.15).float()
+
+        goal_hand_rew = torch.zeros(self.num_envs, device=self.device, dtype=torch.float)
+        close_mask = (hand_close + fingers_close) == 2
+        goal_hand_rew[close_mask] = self.goal_tracking_scale * (0.9 - self.goal_dist_scale * goal_dist[close_mask])
+
+        # Layer 3: Staged lift reward
+        object_height = obj_pos[:, 2]
+        hand_up = torch.zeros(self.num_envs, device=self.device, dtype=torch.float)
+        lift_mask = object_height >= self.lift_z
+        hand_up[lift_mask] = self.lift_base_reward + self.lift_action_scale * actions[lift_mask, 2]
+        maintain_mask = object_height >= self.maintain_z
+        hand_up[maintain_mask] = self.maintain_reward
+        hand_up = hand_up * self.lift_reward_scale
+
+        # Layer 4: Success bonus
+        bonus = torch.zeros(self.num_envs, device=self.device, dtype=torch.float)
+        success_mask = goal_dist <= self.success_distance
+        bonus[success_mask] = self.success_bonus / (1.0 + 10.0 * goal_dist[success_mask])
+
+        unigrasp_reward = reward_base + goal_hand_rew + hand_up + bonus
+
+        self.extras['unigrasp/goal_dist'] = goal_dist.mean()
+        self.extras['unigrasp/reward_base'] = reward_base.mean()
+        self.extras['unigrasp/goal_hand_rew'] = goal_hand_rew.mean()
+        self.extras['unigrasp/hand_up'] = hand_up.mean()
+        self.extras['unigrasp/bonus'] = bonus.mean()
+        self.extras['unigrasp/total'] = unigrasp_reward.mean()
+
+        return unigrasp_reward
 
     def post_physics_step(self):
         self.progress_buf += 1
@@ -571,6 +641,17 @@ class AllegroHandHora(VecTask):
         self.pose_diff_penalty_scale = r_config.get('poseDiffPenaltyScale', r_config.get('pose_diff_penalty_scale', -0.3))
         self.torque_penalty_scale = r_config['torquePenaltyScale']
         self.work_penalty_scale = r_config['workPenaltyScale']
+        # UniDexGrasp2-style reward parameters
+        self.goal_tracking_scale = r_config.get('goalTrackingScale', 1.0)
+        self.goal_dist_scale = r_config.get('goalDistScale', 2.0)
+        self.lift_reward_scale = r_config.get('liftRewardScale', 1.0)
+        self.lift_z = r_config.get('liftZ', 0.2)
+        self.lift_base_reward = r_config.get('liftBaseReward', 0.1)
+        self.lift_action_scale = r_config.get('liftActionScale', 0.1)
+        self.maintain_z = r_config.get('maintainZ', 0.3)
+        self.maintain_reward = r_config.get('maintainReward', 0.2)
+        self.success_distance = r_config.get('successDistance', 0.05)
+        self.success_bonus = r_config.get('successBonus', 1.0)
 
     def _create_object_asset(self):
         # object file to asset

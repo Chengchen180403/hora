@@ -42,6 +42,17 @@ env:
     poseDiffPenaltyScale: -0.3
     torquePenaltyScale: -0.1
     workPenaltyScale: -2.0
+    # UniDexGrasp2-style reward parameters
+    goalTrackingScale: 1.0
+    goalDistScale: 2.0
+    liftRewardScale: 1.0
+    liftZ: 0.2
+    liftBaseReward: 0.1
+    liftActionScale: 0.1
+    maintainZ: 0.3
+    maintainReward: 0.2
+    successDistance: 0.05
+    successBonus: 1.0
 
   baseObjScale: 0.8
   
